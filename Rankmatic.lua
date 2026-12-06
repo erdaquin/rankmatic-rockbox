@@ -290,8 +290,10 @@ end
 
 local function archive_choices(journal,data)
     local folder=root.."choices-old"
-    rb.mkdir(folder)
-    local stem=folder.."/"..journal:match("([^/]+)$").."-"..os.date("%Y-%m-%d")
+    -- Rockbox 4.0 Lua does not expose mkdir. Keep backups beside the
+    -- active journal until the archive directory exists.
+    local prefix=rb.dir_exists(folder) and (folder.."/") or (folder.."-")
+    local stem=prefix..journal:match("([^/]+)$").."-"..os.date("%Y-%m-%d")
     local dest=stem
     local serial=1
     while rb.file_exists(dest) do
