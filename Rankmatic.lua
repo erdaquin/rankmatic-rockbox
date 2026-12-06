@@ -67,7 +67,8 @@ local function catalog()
                 albums[#albums+1] = byname[id]
             end
             local album = byname[id]
-            album.songs[#album.songs+1] = {path=filename, length=u32(r,57), title=tag(song_titles,u32(r,13))}
+            album.songs[#album.songs+1] = {path=filename, length=u32(r,57), title=tag(song_titles,u32(r,13)),
+                disc=u32(r,41), number=u32(r,45)}
             local stars = u32(r,65)
             if stars > 0 then
                 album.stars = math.max(album.stars or 0, math.min(5,stars))
@@ -89,7 +90,14 @@ local function button()
     while true do
         local b = rb.button_get(true)
         if b==key.BUTTON_PREV or b==key.BUTTON_NEXT or b==key.BUTTON_PLAY or b==key.BUTTON_BACK or b==key.BUTTON_MENU or b==key.BUTTON_SCROLL_FWD or b==key.BUTTON_SCROLL_BACK then return b end
-        rb.default_event_handler(b)
+        local repeat_flag=key.BUTTON_REPEAT or 0
+        if key.BUTTON_VOL_UP and (b==key.BUTTON_VOL_UP or b==key.BUTTON_VOL_UP+repeat_flag) then
+            rb.adjust_volume(1)
+        elseif key.BUTTON_VOL_DOWN and (b==key.BUTTON_VOL_DOWN or b==key.BUTTON_VOL_DOWN+repeat_flag) then
+            rb.adjust_volume(-1)
+        else
+            rb.default_event_handler(b)
+        end
     end
 end
 local _,_,line = rb.font_getstringsize("Ag",rb.FONT_UI)
@@ -250,35 +258,148 @@ local function append(journal,c)
     assert(f:close())
 end
 
-local function replay(targets,seeds,journal)
-    local names={}
-    for _,a in ipairs(targets) do names[#names+1]=#a.id..":"..a.id end
-    local signature=table.concat(names)
-    for _,a in ipairs(seeds) do signature=signature.."|"..a.stars..":"..#a.id..":"..a.id end
-    signature=signature.."\n"
-    local choices={}
-    if rb.file_exists(journal) then
-        local f=openfile(journal,"rb")
-        if f:read(#signature)==signature then
-            for c in (f:read("*a") or ""):gmatch(".") do
-                if c=="U" then
-                    choices[#choices]=nil
-                else
-                    assert(c=="L" or c=="R","Invalid saved choices")
-                    choices[#choices+1]=c
-                end
-            end
-        else
-            assert(f:close())
-            fail("Library or selection changed. Choose Start over for this mode.")
+local function read_choices(journal)
+    local f=openfile(journal,"rb")
+    local data=f:read("*a") or ""
+    assert(f:close())
+    local targets,seeds,choices={},{},{}
+    local at=1
+    while data:sub(at,at)~="\n" do
+        local start,last,stars,n=data:find("|([1-5]):(%d+):",at)
+        if start~=at then
+            start,last,n=data:find("(%d+):",at)
+            stars=nil
         end
-        assert(f:close())
-    else
-        local f=openfile(journal..".tmp","wb")
-        assert(f:write(signature))
-        assert(f:close())
-        assert(os.rename(journal..".tmp",journal))
+        local length=tonumber(n)
+        assert(start==at and length and length>0 and length<=#data-last,"Invalid saved choices header")
+        local entry={id=data:sub(last+1,last+length),stars=tonumber(stars)}
+        local list=stars and seeds or targets
+        list[#list+1]=entry
+        at=last+length+1
     end
+    for c in data:sub(at+1):gmatch(".") do
+        if c=="U" then
+            choices[#choices]=nil
+        else
+            assert(c=="L" or c=="R","Invalid saved choices")
+            choices[#choices+1]=c
+        end
+    end
+    return targets,seeds,choices,data
+end
+
+local function archive_choices(journal,data)
+    local folder=root.."choices-old"
+    -- Rockbox 4.0 Lua does not expose mkdir. Keep backups beside the
+    -- active journal until the archive directory exists.
+    local prefix=rb.dir_exists(folder) and (folder.."/") or (folder.."-")
+    local stem=prefix..journal:match("([^/]+)$").."-"..os.date("%Y-%m-%d")
+    local dest=stem
+    local serial=1
+    while rb.file_exists(dest) do
+        serial=serial+1
+        dest=stem.."-"..serial
+    end
+    if data then
+        local f=openfile(dest..".tmp","wb")
+        assert(f:write(data))
+        assert(f:close())
+        assert(os.rename(dest..".tmp",dest))
+    else
+        assert(os.rename(journal,dest))
+    end
+end
+
+local function save_choices(journal,targets,seeds,choices,previous)
+    local f=openfile(journal..".tmp","wb")
+    for _,a in ipairs(targets) do assert(f:write(#a.id..":"..a.id)) end
+    for _,a in ipairs(seeds) do assert(f:write("|"..a.stars..":"..#a.id..":"..a.id)) end
+    assert(f:write("\n",table.concat(choices)))
+    assert(f:close())
+    if previous then archive_choices(journal,previous) end
+    assert(os.rename(journal..".tmp",journal))
+end
+
+-- Recover completed insertions and the bounds of the unfinished insertion.
+local function saved_positions(targets,seeds,choices)
+    local ordered={}
+    for i,a in ipairs(seeds) do ordered[i]=a end
+    local vote,partial,lower,upper=1
+    for _,a in ipairs(targets) do
+        local lo,hi=0,#ordered
+        while lo<hi and choices[vote] do
+            local mid=div(lo+hi,2)
+            if choices[vote]=="L" then hi=mid else lo=mid+1 end
+            vote=vote+1
+        end
+        if lo<hi then
+            partial,lower,upper=a.id,lo,hi
+            break
+        end
+        table.insert(ordered,lo+1,a)
+    end
+    assert(vote>#choices,"Excess saved choices")
+    local position={}
+    for i,a in ipairs(ordered) do position[a.id]=i end
+    return position,partial,lower,upper
+end
+
+local function reconcile(journal,targets,seeds)
+    if not rb.file_exists(journal) then return targets,{} end
+    local old,old_seeds,choices,data=read_choices(journal)
+    local known={}
+    for _,a in ipairs(targets) do known[a.id]=a end
+    local pending={}
+    for _,a in ipairs(old) do
+        if known[a.id] then
+            pending[#pending+1]=known[a.id]
+            known[a.id]=nil
+        end
+    end
+    for _,a in ipairs(targets) do
+        if known[a.id] then pending[#pending+1]=a end
+    end
+    local same=same_catalog(old,pending) and same_catalog(old_seeds,seeds)
+    if same then
+        for i,a in ipairs(seeds) do
+            if a.stars~=old_seeds[i].stars then same=false break end
+        end
+    end
+    if same then return pending,choices end
+    if #pending==0 then
+        archive_choices(journal)
+        return pending,{}
+    end
+    local pos,partial,lower,upper=saved_positions(old,old_seeds,choices)
+    local ordered,migrated={},{}
+    for i,a in ipairs(seeds) do ordered[i]=a end
+    for _,a in ipairs(pending) do
+        local lo,hi=0,#ordered
+        while lo<hi do
+            local mid=div(lo+hi,2)
+            local pivot=pos[ordered[mid+1].id]
+            local candidate=pos[a.id]
+            local c
+            if pivot and candidate then
+                c=candidate<pivot and "L" or "R"
+            elseif pivot and a.id==partial then
+                if pivot<=lower then c="R" elseif pivot>upper then c="L" end
+            end
+            if not c then break end
+            migrated[#migrated+1]=c
+            if c=="L" then hi=mid else lo=mid+1 end
+        end
+        if lo<hi then break end
+        table.insert(ordered,lo+1,a)
+    end
+    save_choices(journal,pending,seeds,migrated,data)
+    return pending,migrated
+end
+
+local function replay(targets,seeds,journal)
+    local choices
+    targets,choices=reconcile(journal,targets,seeds)
+    if not rb.file_exists(journal) then save_choices(journal,targets,seeds,choices) end
     while true do
         local ordered={}
         for i,a in ipairs(seeds) do ordered[i]=a end
@@ -477,16 +598,59 @@ local function apply(rating,albums,journal,ordered)
     stage_order(ordered,rating)
     assert(os.rename(backup..".tmp",backup))
     assert(os.rename(stage,index),"Could not install rated database")
-    if journal then os.remove(journal) end
     if not os.rename(order_path..".tmp",order_path) then
         fail("Ratings applied, but could not save exact order")
     end
+    if journal then archive_choices(journal) end
     rb.splash(3*rb.HZ,"Album ratings applied")
 end
+local function play_album(album)
+    local songs={}
+    for _,song in ipairs(album.songs) do
+        if not song.path:find("[\r\n]") and rb.file_exists(song.path) then
+            songs[#songs+1]=song
+        end
+    end
+    if #songs==0 then
+        rb.splash(2*rb.HZ,"No playable tracks found")
+        return
+    end
+    table.sort(songs,function(a,b)
+        local ad,bd=math.max(1,a.disc),math.max(1,b.disc)
+        if ad~=bd then return ad<bd end
+        if a.number~=b.number then return a.number<b.number end
+        return a.path<b.path
+    end)
+    local filename="album.m3u8"
+    local f=openfile(root..filename..".tmp","wb")
+    for _,song in ipairs(songs) do assert(f:write(song.path,"\n")) end
+    assert(f:close())
+    stop_preview()
+    rb.audio("stop")
+    assert(os.rename(root..filename..".tmp",root..filename))
+    assert(rb.playlist("create",root:sub(1,-2),filename)==0
+        and rb.playlist("amount")==#songs,"Could not load album playlist")
+    rb.playlist("start",0,0,0)
+end
+
+local function set_rank(album,seeds,albums)
+    local places={}
+    for i,a in ipairs(seeds) do places[i]=i..". Before "..a.name end
+    places[#seeds+1]=(#seeds+1)..". Last"
+    local position=menu("Set rank: "..album.name,places)
+    if not position then return end
+    if menu("Set "..album.name.." to #"..position,{"Apply rank","Cancel"})~=1 then return end
+    local ordered={}
+    for i,a in ipairs(seeds) do ordered[i]=a end
+    table.insert(ordered,position,album)
+    apply(ratings(ordered,seeds),albums,nil,ordered)
+end
+
 local function rank(mode,albums)
     local targets,seeds={},{}
     local journal=root..({"choices-edit","choices","choices-unranked"})[mode]
     local ranked=ranked_albums(albums)
+    local action
     if mode==1 then
         local names={}
         for i,a in ipairs(ranked) do
@@ -496,6 +660,12 @@ local function rank(mode,albums)
         local picked=menu("View/edit ranking",names)
         if not picked then return false end
         targets[1]=ranked[picked]
+        action=menu(targets[1].name,{"Play album","Re-rank album","Manually set rank"})
+        if not action then return true end
+        if action==1 then
+            play_album(targets[1])
+            return true
+        end
     else
         for _,a in ipairs(albums) do
             if mode==2 or not a.stars then targets[#targets+1]=a end
@@ -506,14 +676,22 @@ local function rank(mode,albums)
             if a.stars and a~=targets[1] then seeds[#seeds+1]=a end
         end
     end
+    if action==3 then
+        set_rank(targets[1],seeds,albums)
+        return true
+    end
     if #targets==0 then
         rb.splash(2*rb.HZ,"All albums have a rating")
         return false
     end
+    if mode==1 and rb.file_exists(journal) then
+        local old=read_choices(journal)
+        if not same_catalog(old,targets) then archive_choices(journal) end
+    end
     if rb.file_exists(journal) then
         local action=menu("Saved ranking",{"Resume comparisons","Start over"})
         if not action then return true end
-        if action==2 then assert(os.remove(journal)) end
+        if action==2 then archive_choices(journal) end
     end
     if mode==1 and #seeds==0 then
         local stars=menu("No rated albums to compare",{"1 star","2 stars","3 stars","4 stars","5 stars"})
@@ -525,10 +703,36 @@ local function rank(mode,albums)
     return true
 end
 
+local function reconcile_library(albums)
+    local journal=root.."choices"
+    reconcile(journal,albums,{})
+    local ranked,unranked={},{}
+    local by_id={}
+    for _,a in ipairs(ranked_albums(albums)) do
+        by_id[a.id]=a
+        if a.stars then ranked[#ranked+1]=a end
+    end
+    for _,a in ipairs(albums) do
+        if not a.stars then unranked[#unranked+1]=a end
+    end
+    reconcile(root.."choices-unranked",unranked,ranked)
+    local edit=root.."choices-edit"
+    if rb.file_exists(edit) then
+        local old=read_choices(edit)
+        local target=old[1] and by_id[old[1].id]
+        local seeds={}
+        for _,a in ipairs(ranked) do
+            if a~=target then seeds[#seeds+1]=a end
+        end
+        reconcile(edit,target and {target} or {},seeds)
+    end
+end
+
 local function run()
     local custom=setting("tagcache_db_path")
     if custom and custom~="" and custom~="/.rockbox" then fail("Requires default database path") end
     rb.splash(1,"Reading album database")
+    reconcile_library(catalog())
     while true do
         local mode=menu("Rankmatic",{"View/edit ranking","Rank all albums","Rank unranked albums"})
         if not mode then return end
