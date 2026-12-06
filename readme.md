@@ -1,12 +1,15 @@
-Rankmatic for Aigo Eros Q • Rockbox 4.0 • erosqnative
+# Rankmatic for Aigo Eros Q
 
+Rankmatic ranks your all of your albums against all of your other albums using
+binary insertion. This allows you to establish your albums place in your
+library without comparing to every other album.
+
+## Install
 Copy Rankmatic.lua and the accompanying Rankmatic folder to the same folder on
 the player's SD card (the card root works). Eject the player. In Rockbox, open
 Files and select Rankmatic.lua. If you cannot see it, set Show Files to All.
-The installed Rockbox Lua viewer runs the script.
 
-Use the scroll wheel or RW/FF to move in the menu and PLAY to select.
-
+## How to use
 View/edit ranking lists every album. Rated albums appear in order with their
 position and rating, followed by unranked albums. Press PLAY on an album to
 set aside its old position and re-rank it against the other rated albums.
@@ -27,15 +30,7 @@ If the selection or library has changed, choose Start over for that mode.
 
 Turn the jog wheel back to audition the left album, or forward to audition
 the right album. Each turn after a short pause picks a random available track
-and starts at a random position within it. Moving directly in the opposite
-direction switches sides. Votes and leaving the comparison stop playback.
-Audition uses Rockbox's current playlist. It replaces the current queue after
-you confirm, and writes a one-track audition.m3u8 in the Rankmatic folder.
-
-On the final screen, press PLAY to replace track ratings. Stop playback first,
-finish any database scan, and turn off Load To RAM and Auto Update in Database
-settings. If you changed Load To RAM, restart Rockbox before applying. Use the
-default database path. After applying, you can restore your database settings.
+and starts at a random position within it.
 
 The plugin groups tracks by album artist and album title, using track artist
 when album artist is missing and folder name when album title is missing.
